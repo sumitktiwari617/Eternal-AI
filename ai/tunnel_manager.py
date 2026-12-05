@@ -296,66 +296,102 @@ def start_cloudflare_tunnel(port: int = 8001) -> Optional[str]:
 
 
 import queue as _queue
+from urllib.parse import urlparse as _urlparse
+
+
+_IGNORED_BANNER_HOSTS = {
+    "localhost.run",
+    "admin.localhost.run",
+    "serveo.net",
+}
+
+
+def _is_valid_public_tunnel_url(url: str) -> bool:
+    """Rejects welcome-banner documentation links and malformed URLs."""
+    try:
+        parsed = _urlparse(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            return False
+        host = parsed.hostname.lower()
+        if host in _IGNORED_BANNER_HOSTS:
+            return False
+        if parsed.fragment or (parsed.path and parsed.path not in ("/", "")):
+            return False
+        return "." in host and len(host) > 5
+    except Exception:
+        return False
 
 
 def _ssh_read_url(proc, url_patterns, timeout_sec: float) -> Optional[str]:
     """
-    Reads subprocess output lines via a background thread (non-blocking).
-    Returns the first HTTPS URL that matches any of the given domain patterns,
-    or None if timeout_sec elapses without a match.
-    This avoids readline() blocking past the timeout.
+    Reads subprocess output lines via a single background daemon thread.
+    Returns the first valid HTTPS tunnel URL that matches the domain patterns,
+    then switches the same reader thread into quiet drain mode so pipe buffers
+    never deadlock without spawning a second concurrent reader.
     """
     line_q: _queue.Queue = _queue.Queue()
+    drain_only = threading.Event()
 
-    def _reader(pipe, q):
+    def _reader(pipe, q, drain_flag):
         try:
             for raw_line in pipe:
-                q.put(raw_line)
+                if not drain_flag.is_set():
+                    q.put(raw_line)
         except Exception:
             pass
         finally:
-            q.put(None)  # EOF sentinel
+            if not drain_flag.is_set():
+                q.put(None)  # EOF sentinel
 
-    reader_thread = threading.Thread(target=_reader, args=(proc.stdout, line_q), daemon=True)
+    reader_thread = threading.Thread(
+        target=_reader, args=(proc.stdout, line_q, drain_only), daemon=True
+    )
     reader_thread.start()
 
     deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        remaining = max(0.0, deadline - time.time())
-        try:
-            raw = line_q.get(timeout=min(remaining + 0.1, 1.0))
-        except _queue.Empty:
-            if proc.poll() is not None:
+    try:
+        while time.time() < deadline:
+            remaining = max(0.0, deadline - time.time())
+            try:
+                raw = line_q.get(timeout=min(remaining + 0.1, 1.0))
+            except _queue.Empty:
+                if proc.poll() is not None:
+                    break
+                continue
+            if raw is None:  # EOF
                 break
-            continue
-        if raw is None:  # EOF
-            break
-        line = raw.strip()
-        if not line:
-            continue
-        logger.debug(f"[ssh-tunnel] {line}")
+            line = raw.strip()
+            if not line:
+                continue
+            logger.debug(f"[ssh-tunnel] {line}")
 
-        # Primary: match known lhr.life / serveo / cloudflare domains exactly
-        for pattern in url_patterns:
-            m = re.search(pattern, line)
-            if m:
-                url = m.group(0).rstrip("/.,")
-                # Reject bare domain-only strings (must start with https://)
-                if url.startswith("https://") and len(url) > 12:
-                    return url
+            # Primary: match assigned tunnel subdomains (e.g. *.lhr.life, *.serveo.net)
+            for pattern in url_patterns:
+                m = re.search(pattern, line)
+                if m:
+                    url = m.group(0).rstrip("/.,]")
+                    if _is_valid_public_tunnel_url(url):
+                        return url
 
-        # Secondary: catch-all — only if line contains "tunneled" or "forwarding" keyword
-        # (avoids matching docs/banner URLs from the welcome text)
-        if ("tunnel" in line.lower() or "forward" in line.lower()) and "https://" in line:
-            m = re.search(r"https://[^\s\"',]+", line)
-            if m:
-                url = m.group(0).rstrip("/.,")
-                if url.startswith("https://") and len(url) > 12:
-                    return url
+            # Secondary: catch-all ONLY for actual forwarding lines, never welcome banners
+            low = line.lower()
+            if ("tunneled with" in low or "forwarding http" in low) and "https://" in low:
+                m = re.search(r"https://[^\s\"',\]\)]+", line)
+                if m:
+                    url = m.group(0).rstrip("/.,]")
+                    if _is_valid_public_tunnel_url(url):
+                        return url
 
-        if proc.poll() is not None:
-            logger.warning(f"SSH tunnel process exited (code {proc.returncode})")
-            break
+            if proc.poll() is not None:
+                logger.warning(f"SSH tunnel process exited (code {proc.returncode})")
+                break
+    finally:
+        drain_only.set()
+        while not line_q.empty():
+            try:
+                line_q.get_nowait()
+            except _queue.Empty:
+                break
 
     return None
 
@@ -375,14 +411,6 @@ def start_ssh_tunnel(port: int = 8001) -> Optional[str]:
             ssh_exe = str(sys32_ssh)
 
     null_file = "NUL" if os.name == "nt" else "/dev/null"
-
-    def _drain_stdout(pipe):
-        """Continuously drains stdout in a daemon thread so the OS pipe buffer never deadlocks."""
-        try:
-            for _ in pipe:
-                pass
-        except Exception:
-            pass
 
     # 1. Try localhost.run (Primary) — wait up to 45s (localhost.run takes 20-30s to output URL)
     try:
@@ -407,15 +435,14 @@ def start_ssh_tunnel(port: int = 8001) -> Optional[str]:
         _ssh_process = proc
 
         lhr_patterns = [
-            r"https://[a-zA-Z0-9\-]+\.lhr\.life",
             r"https://[a-zA-Z0-9\-]+\.app\.lhr\.life",
+            r"https://[a-zA-Z0-9\-]+\.lhr\.life",
             r"https://[a-zA-Z0-9\-]+\.lhr\.pro",
             r"https://[a-zA-Z0-9\-]+\.lhrtunnel\.com",
         ]
         url = _ssh_read_url(proc, lhr_patterns, timeout_sec=45.0)
         if url:
             logger.info(f"SUCCESS: Antivirus-Safe OpenSSH Tunnel active: {url}")
-            threading.Thread(target=_drain_stdout, args=(proc.stdout,), daemon=True).start()
             return url
         else:
             logger.warning("localhost.run did not return a usable URL within 45s.")
@@ -448,11 +475,13 @@ def start_ssh_tunnel(port: int = 8001) -> Optional[str]:
         )
         _ssh_process = proc
 
-        serveo_patterns = [r"https://[a-zA-Z0-9\-]+\.serveo(?:usercontent)?\.com"]
+        serveo_patterns = [
+            r"https://[a-zA-Z0-9\-]+\.serveousercontent\.com",
+            r"https://[a-zA-Z0-9\-]+\.serveo\.(?:net|com)",
+        ]
         url = _ssh_read_url(proc, serveo_patterns, timeout_sec=30.0)
         if url:
             logger.info(f"SUCCESS: Serveo OpenSSH Tunnel active: {url}")
-            threading.Thread(target=_drain_stdout, args=(proc.stdout,), daemon=True).start()
             return url
         else:
             logger.warning("serveo.net did not return a usable URL within 30s.")
@@ -533,6 +562,9 @@ def register_tunnel_with_backend(backend_url: str, tunnel_url: str, secret_token
         "X-AI-Secret-Token": token
     }
 
+    is_local = ("127.0.0.1" in backend_url or "localhost" in backend_url)
+    req_timeout = 3.0 if is_local else 45.0
+
     try:
         req = urllib.request.Request(
             endpoint,
@@ -540,13 +572,16 @@ def register_tunnel_with_backend(backend_url: str, tunnel_url: str, secret_token
             headers=headers,
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=12.0) as resp:
+        with urllib.request.urlopen(req, timeout=req_timeout) as resp:
             if resp.status == 200:
                 body = json.loads(resp.read().decode("utf-8"))
                 logger.info(f"SUCCESS: Tunnel registered with {backend_url} -> {body.get('message')}")
                 return True
     except Exception as e:
-        logger.warning(f"Failed to register tunnel with {backend_url}: {e}")
+        if is_local:
+            logger.debug(f"Local backend {backend_url} not running (skipped): {e}")
+        else:
+            logger.warning(f"Failed to register tunnel with {backend_url}: {e}")
     return False
 
 
@@ -607,7 +642,7 @@ def run_tunnel_manager():
         try:
             import urllib.request
             verify_url = f"{target_render.rstrip('/')}/api/ai/tunnel-status"
-            with urllib.request.urlopen(verify_url, timeout=6.0) as resp:
+            with urllib.request.urlopen(verify_url, timeout=25.0) as resp:
                 status_data = json.loads(resp.read().decode("utf-8"))
                 if status_data.get("tunnel_alive"):
                     print("       [+] SUCCESS: Render Cloud reports Tunnel is ONLINE & ACTIVE!")

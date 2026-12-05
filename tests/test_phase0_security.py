@@ -334,6 +334,34 @@ def test_cloudflare_tunnel_handles_antivirus_quarantine(monkeypatch):
     assert url is None
 
 
+def test_ssh_read_url_ignores_localhost_run_banner():
+    """Verify _ssh_read_url skips localhost.run welcome-banner docs URLs and captures the real tunnel URL."""
+    import io
+    from ai.tunnel_manager import _ssh_read_url
+
+    class DummyProc:
+        def __init__(self, lines):
+            self.stdout = io.StringIO("\n".join(lines) + "\n")
+        def poll(self):
+            return None
+
+    banner_and_tunnel = [
+        "===============================================================================",
+        "Welcome to localhost.run!",
+        "To set up and manage custom domains go to https://admin.localhost.run/",
+        "More details on custom domains at https://localhost.run/docs/custom-domains",
+        "create a free tunnel without a key at [https://localhost.run/docs/faq#generating-an-ssh-key].",
+        "6854d556a7f27e.lhr.life tunneled with tls termination, https://6854d556a7f27e.lhr.life",
+    ]
+    proc = DummyProc(banner_and_tunnel)
+    patterns = [
+        r"https://[a-zA-Z0-9\-]+\.app\.lhr\.life",
+        r"https://[a-zA-Z0-9\-]+\.lhr\.life",
+    ]
+    url = _ssh_read_url(proc, patterns, timeout_sec=5.0)
+    assert url == "https://6854d556a7f27e.lhr.life"
+
+
 # =====================================================================
 # 11. NO HARDCODED METRICS & ACCURATE TIMESTAMPS
 # =====================================================================
